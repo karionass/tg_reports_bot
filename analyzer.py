@@ -13,23 +13,28 @@ from database import (
 
 logger = logging.getLogger(__name__)
 
-GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    "{model}:generateContent?key={key}"
-)
+# GEMINI_URL = (
+#     "https://generativelanguage.googleapis.com/v1beta/models/"
+#     "{model}:generateContent?key={key}"
+# )
 
+OLLAMA_URL = "http://localhost:11434/api/generate"
 
-async def _gemini(prompt: str, system: str, max_tokens: int = 3000) -> str:
-    url = GEMINI_URL.format(model=config.GEMINI_MODEL, key=config.GEMINI_API_KEY)
+async def _ollama(prompt: str, system: str) -> str:
     payload = {
-        "system_instruction": {"parts": [{"text": system}]},
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2},
+        "model": config.OLLAMA_MODEL,
+        "system": system,
+        "prompt": prompt,
+        "stream": False,
+        "options": {
+            "temperature": 0.2,
+            "num_predict": 3000,
+        },
     }
-    async with httpx.AsyncClient(timeout=60) as client:
-        resp = await client.post(url, json=payload)
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(OLLAMA_URL, json=payload)
         resp.raise_for_status()
-    return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+    return resp.json()["response"]
 
 
 # ── Classify ──────────────────────────────────────────────────────────────────
@@ -53,24 +58,33 @@ CLASSIFY_SYSTEM = """Ты — классификатор сообщений сл
 - medium: мешает работе, есть обходное решение
 - low: пожелание, косметика, вопрос
 
-Верни ТОЛЬКО JSON-массив, без markdown и пояснений."""
+Верни ТОЛЬКО JSON-массив объектов, без markdown, без пояснений, без лишнего текста."""
 
 
 async def classify_pending() -> int:
-    messages = await get_unclassified(limit=200)
+    messages = await get_unclassified(limit=50)  # smaller batches for local model
     if not messages:
         return 0
+
     payload = [{"id": m["id"], "text": m["text"][:400]} for m in messages]
-    prompt = f"Классифицируй:\n{json.dumps(payload, ensure_ascii=False)}"
+    prompt = f"Классифицируй следующие сообщения и верни ТОЛЬКО JSON-массив:\n{json.dumps(payload, ensure_ascii=False)}"
+
     try:
-        raw = await _gemini(prompt, CLASSIFY_SYSTEM, max_tokens=2000)
+        raw = await _ollama(prompt, CLASSIFY_SYSTEM)
         raw = raw.strip()
+        # Strip markdown fences if model added them
         if "```" in raw:
             parts = raw.split("```")
             raw = parts[1] if len(parts) > 1 else parts[0]
             if raw.startswith("json"):
                 raw = raw[4:]
-        items = json.loads(raw.strip())
+        # Find JSON array in response (model might add extra text)
+        start = raw.find("[")
+        end = raw.rfind("]") + 1
+        if start == -1 or end == 0:
+            logger.error("No JSON array found in classify response")
+            return 0
+        items = json.loads(raw[start:end])
         await update_classifications(items)
         logger.info("Classified %d messages", len(items))
         return len(items)
@@ -81,7 +95,7 @@ async def classify_pending() -> int:
 
 # ── Report ────────────────────────────────────────────────────────────────────
 
-REPORT_SYSTEM = """Ты — аналитик службы поддержки. Составь отчёт на русском языке.
+REPORT_SYSTEM = """Ты — аналитик службы поддержки. Составь подробный отчёт на русском языке.
 
 Структура:
 1. 📊 <b>Общая сводка</b> — период, кол-во по категориям, из каких чатов
@@ -102,10 +116,7 @@ async def generate_report(period_days: int | None = None) -> str | None:
         since = (datetime.now(timezone.utc) - timedelta(days=period_days)).isoformat()
     else:
         last_date = await get_last_report_date()
-        if last_date:
-            since = last_date
-        else:
-            since = "2000-01-01T00:00:00" 
+        since = last_date if last_date else "2000-01-01T00:00:00"
 
     messages = await get_messages_since(since)
     if not messages:
@@ -114,9 +125,9 @@ async def generate_report(period_days: int | None = None) -> str | None:
     period_from = messages[0]["date"][:10]
     period_to   = messages[-1]["date"][:10]
 
-    cat_counts  = Counter(m["category"] for m in messages)
-    pri_counts  = Counter(m["priority"] for m in messages)
-    chats       = list({m.get("chat_title") or str(m["chat_id"]) for m in messages})
+    cat_counts = Counter(m["category"] for m in messages)
+    pri_counts = Counter(m["priority"] for m in messages)
+    chats      = list({m.get("chat_title") or str(m["chat_id"]) for m in messages})
 
     stats = (
         f"Период: {period_from} — {period_to}\n"
@@ -133,14 +144,16 @@ async def generate_report(period_days: int | None = None) -> str | None:
     samples = ""
     for cat, msgs in by_cat.items():
         samples += f"\n## {cat.upper()} ({len(msgs)})\n"
-        for m in msgs[:12]:
+        for m in msgs[:10]:
             samples += (
                 f"[{m['date'][:10]}][{m.get('chat_title','')}]"
-                f" {m.get('sender_name','?')}: {m['text'][:250]}\n---\n"
+                f" {m.get('sender_name','?')}: {m['text'][:200]}\n---\n"
             )
 
+    prompt = f"Статистика:\n{stats}\nПримеры сообщений:\n{samples}"
+
     try:
-        text = await _gemini(f"Статистика:\n{stats}\nПримеры:\n{samples}", REPORT_SYSTEM)
+        text = await _ollama(prompt, REPORT_SYSTEM)
         await save_report(period_from, period_to, text)
         return text
     except Exception as e:
